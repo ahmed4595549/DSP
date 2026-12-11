@@ -1,4 +1,4 @@
-load('ECG_100_RealNoisy.mat');
+load(fullfile('data', 'ECG_100_RealNoisy.mat'));
 
 % Input signal for filtering
 x = noisyECG_real;
