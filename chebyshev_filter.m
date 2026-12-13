@@ -1,187 +1,135 @@
 
 clc;
-clear;
 close all;
 
-%% LOAD ECG DATA
+%% 1. CHECK LOADED ECG DATA
 
-load(fullfile('data','ECG_100_RealNoisy.mat'));
+% Run load_noisy_signal.m before running this file.
+% Required variables: x, reference, Fs
 
-Fs = 360;
+if ~exist('x','var') || ~exist('reference','var') || ~exist('Fs','var')
+    error('Run load_noisy_signal.m first.');
+end
 
-% Noisy ECG signal
-x = noisyECG_real(:);
-
-% Original clean ECG signal
-reference = ecg(:);
+x = x(:);
+reference = reference(:);
 
 if length(x) ~= length(reference)
     error('ECG signals must have the same length.');
 end
 
+Fn = Fs/2;
 
-%% 1. CHEBYSHEV TYPE I HIGH-PASS FILTER
-% Remove Baseline Wander
+%% 2. CHEBYSHEV TYPE I HIGH-PASS FILTER
+% Remove baseline wander below 0.3 Hz
+% Passband starts at 0.5 Hz
 
 fprintf('\n========== CHEBYSHEV HIGH-PASS FILTER ==========\n');
 
-%% Step 1: Filter Specifications
+Fp_hp = 0.5;
+Fstop_hp = 0.3;
 
-Fp = 0.5;
-Fstop = 0.3;
+Rp_hp = 1;
+As_hp = 40;
 
-Rp = 1;
-As = 40;
+OmegaP = 2*Fs*tan(pi*Fp_hp/Fs);
+OmegaS = 2*Fs*tan(pi*Fstop_hp/Fs);
 
-Fn = Fs/2;
+epsilon_hp = sqrt(10^(Rp_hp/10)-1);
 
-Wp = Fp/Fn;
-Ws = Fstop/Fn;
+N_real_hp = acosh(sqrt((10^(As_hp/10)-1)/epsilon_hp^2)) ...
+            / acosh(OmegaP/OmegaS);
 
-fprintf('\n===== FILTER SPECIFICATIONS =====\n');
-fprintf('Fs = %.2f Hz\n',Fs);
-fprintf('Fp = %.2f Hz\n',Fp);
-fprintf('Fstop = %.2f Hz\n',Fstop);
-fprintf('Rp = %.2f dB\n',Rp);
-fprintf('As = %.2f dB\n',As);
+N_hp = ceil(N_real_hp);
 
-
-%% Step 2: Calculate Filter Order
-
-epsilon = sqrt(10^(Rp/10)-1);
-
-OmegaP = 2*Fs*tan(pi*Fp/Fs);
-OmegaS = 2*Fs*tan(pi*Fstop/Fs);
-
-N_real = acosh(sqrt((10^(As/10)-1)/ ...
-          (10^(Rp/10)-1))) / ...
-          acosh(OmegaP/OmegaS);
-
-N_hp = ceil(N_real);
-
-fprintf('\n===== FILTER ORDER =====\n');
-fprintf('Epsilon = %.8f\n',epsilon);
-fprintf('OmegaP = %.8f\n',OmegaP);
-fprintf('OmegaS = %.8f\n',OmegaS);
-fprintf('Calculated Order = %.6f\n',N_real);
+fprintf('Calculated Order = %.4f\n',N_real_hp);
 fprintf('Selected Order = %d\n',N_hp);
 
+%% 3. HIGH-PASS ANALOG POLES
 
-%% Step 3: Chebyshev Type I Analog Lowpass Poles
+mu_hp = asinh(1/epsilon_hp)/N_hp;
 
-mu = asinh(1/epsilon)/N_hp;
+alpha_hp = sinh(mu_hp);
+beta_hp = cosh(mu_hp);
 
-alpha = sinh(mu);
-beta = cosh(mu);
-
-pLP = zeros(1,N_hp);
+pLP_hp = zeros(1,N_hp);
 
 for k = 1:N_hp
 
     theta = (2*k-1)*pi/(2*N_hp);
 
-    realPart = -alpha*sin(theta);
-    imagPart = beta*cos(theta);
-
-    pLP(k) = realPart + 1i*imagPart;
+    pLP_hp(k) = -alpha_hp*sin(theta) ...
+                + 1i*beta_hp*cos(theta);
 
 end
 
-fprintf('\n===== ANALOG LOWPASS POLES =====\n');
-disp(pLP);
+%% 4. LOW-PASS TO HIGH-PASS TRANSFORMATION
 
+pAnalog_hp = OmegaP./pLP_hp;
 
-%% Step 4: Lowpass to Highpass Transformation
-
-pHP = OmegaP ./ pLP;
-
-fprintf('\n===== ANALOG HIGHPASS POLES =====\n');
-disp(pHP);
-
-zHP = zeros(1,N_hp);
-
-fprintf('\n===== ANALOG HIGHPASS ZEROS =====\n');
-disp(zHP);
-
-
-%% Step 5: Bilinear Transformation
+%% 5. BILINEAR TRANSFORMATION
 
 C = 2*Fs;
 
-pDigital_hp = (C+pHP)./(C-pHP);
+pDigital_hp = (C+pAnalog_hp)./(C-pAnalog_hp);
 
 zDigital_hp = ones(1,N_hp);
 
-fprintf('\n===== DIGITAL POLES =====\n');
-disp(pDigital_hp);
+%% 6. HIGH-PASS COEFFICIENTS
 
-fprintf('\n===== DIGITAL ZEROS =====\n');
-disp(zDigital_hp);
+a_hp = polynomialFromRoots(pDigital_hp);
+b_hp = polynomialFromRoots(zDigital_hp);
 
-fprintf('\n===== POLE MAGNITUDES =====\n');
-disp(abs(pDigital_hp));
+% Normalize gain at Nyquist frequency
 
-if all(abs(pDigital_hp)<1)
-    disp('High-Pass Filter is STABLE.');
-else
-    disp('High-Pass Filter is UNSTABLE.');
+gain_hp = 1;
+
+for k = 1:length(pDigital_hp)
+    gain_hp = gain_hp*(1+pDigital_hp(k));
 end
 
-
-%% Step 6: Calculate Filter Coefficients
-
-a_hp = real(manualPoly(pDigital_hp));
-
-b_hp = real(manualPoly(zDigital_hp));
-
-productValue = 1;
-
-for k = 1:N_hp
-    productValue = productValue*(1+pDigital_hp(k));
-end
-
-K_hp = 10^(-Rp/20)*productValue/(2^N_hp);
-
-K_hp = real(K_hp);
+K_hp = real(gain_hp)/(2^N_hp);
 
 b_hp = K_hp*b_hp;
+a_hp = real(a_hp);
+b_hp = real(b_hp);
 
-fprintf('\n===== HIGH-PASS NUMERATOR COEFFICIENTS =====\n');
+fprintf('\nHigh-Pass Numerator Coefficients:\n');
 disp(b_hp);
 
-fprintf('\n===== HIGH-PASS DENOMINATOR COEFFICIENTS =====\n');
+fprintf('High-Pass Denominator Coefficients:\n');
 disp(a_hp);
 
+fprintf('Maximum Pole Magnitude = %.8f\n',max(abs(pDigital_hp)));
 
-%% 2. CHEBYSHEV TYPE I NOTCH FILTER
-% Remove Power Line Interference at 50 Hz
+if all(abs(pDigital_hp)<1)
+    fprintf('High-Pass Filter is STABLE.\n');
+else
+    fprintf('High-Pass Filter is UNSTABLE.\n');
+end
+
+
+%% 7. CHEBYSHEV TYPE I NOTCH FILTER
+% Remove power-line interference around 50 Hz
 
 fprintf('\n========== CHEBYSHEV NOTCH FILTER ==========\n');
 
-
-%% Step 1: Filter Specifications
-
 Fp1 = 48;
-Fstop1 = 49;
-Fstop2 = 51;
+Fs1 = 49;
+Fs2 = 51;
 Fp2 = 52;
 
 Rp_notch = 1;
 As_notch = 40;
 
-
-%% Step 2: Prewarping
+%% 8. NOTCH PREWARPING
 
 Op1 = 2*Fs*tan(pi*Fp1/Fs);
-Os1 = 2*Fs*tan(pi*Fstop1/Fs);
-Os2 = 2*Fs*tan(pi*Fstop2/Fs);
+Os1 = 2*Fs*tan(pi*Fs1/Fs);
+Os2 = 2*Fs*tan(pi*Fs2/Fs);
 Op2 = 2*Fs*tan(pi*Fp2/Fs);
 
-
-%% Step 3: Bandstop Transformation Parameters
-
 B = Op2-Op1;
-
 O0 = sqrt(Op1*Op2);
 
 Wls1 = B*Os1/abs(O0^2-Os1^2);
@@ -189,22 +137,19 @@ Wls2 = B*Os2/abs(O0^2-Os2^2);
 
 Wls = min(Wls1,Wls2);
 
-
-%% Step 4: Calculate Chebyshev Order
+%% 9. NOTCH FILTER ORDER
 
 epsilon_notch = sqrt(10^(Rp_notch/10)-1);
 
 N_real_notch = acosh(sqrt((10^(As_notch/10)-1) ...
-                   /epsilon_notch^2)) / acosh(Wls);
+                  /epsilon_notch^2))/acosh(Wls);
 
 N_notch = ceil(N_real_notch);
 
-fprintf('\n===== NOTCH FILTER ORDER =====\n');
 fprintf('Prototype Order = %d\n',N_notch);
 fprintf('Final Notch Order = %d\n',2*N_notch);
 
-
-%% Step 5: Calculate Chebyshev Prototype Poles
+%% 10. NOTCH ANALOG PROTOTYPE POLES
 
 mu_notch = asinh(1/epsilon_notch)/N_notch;
 
@@ -222,10 +167,9 @@ for k = 1:N_notch
 
 end
 
+%% 11. LOW-PASS TO BAND-STOP TRANSFORMATION
 
-%% Step 6: Lowpass to Bandstop Transformation
-
-pBS = zeros(1,2*N_notch);
+pAnalog_notch = zeros(1,2*N_notch);
 
 for k = 1:N_notch
 
@@ -233,60 +177,49 @@ for k = 1:N_notch
 
     discriminant = B^2-4*p^2*O0^2;
 
-    pBS(2*k-1) = (B+sqrt(discriminant))/(2*p);
+    pAnalog_notch(2*k-1) = ...
+        (B+sqrt(discriminant))/(2*p);
 
-    pBS(2*k) = (B-sqrt(discriminant))/(2*p);
+    pAnalog_notch(2*k) = ...
+        (B-sqrt(discriminant))/(2*p);
 
 end
 
+zAnalog_notch = [1i*O0*ones(1,N_notch), ...
+                -1i*O0*ones(1,N_notch)];
 
-% Analog zeros at +j*O0 and -j*O0
+%% 12. NOTCH BILINEAR TRANSFORMATION
 
-zBS = [1i*O0*ones(1,N_notch), ...
-      -1i*O0*ones(1,N_notch)];
+pDigital_notch = (C+pAnalog_notch)./(C-pAnalog_notch);
 
+zDigital_notch = (C+zAnalog_notch)./(C-zAnalog_notch);
 
-%% Step 7: Bilinear Transformation
+%% 13. NOTCH COEFFICIENTS
 
-pDigital_notch = (2*Fs+pBS)./(2*Fs-pBS);
+a_notch = real(polynomialFromRoots(pDigital_notch));
+b_notch = real(polynomialFromRoots(zDigital_notch));
 
-zDigital_notch = (2*Fs+zBS)./(2*Fs-zBS);
+% Normalize gain at DC
 
+sumA = 0;
+sumB = 0;
 
-%% Step 8: Calculate Digital Coefficients
-
-b_notch = real(manualPoly(zDigital_notch));
-
-a_notch = real(manualPoly(pDigital_notch));
-
-
-% Normalize gain according to Chebyshev prototype parity
-
-if mod(N_notch,2)==0
-    targetGain_notch = 10^(-Rp_notch/20);
-else
-    targetGain_notch = 1;
+for k = 1:length(a_notch)
+    sumA = sumA+a_notch(k);
+    sumB = sumB+b_notch(k);
 end
 
-K_notch = targetGain_notch*sum(a_notch)/sum(b_notch);
-
+K_notch = sumA/sumB;
 b_notch = K_notch*b_notch;
 
-
-%% Step 9: Display Coefficients
-
-fprintf('\n===== NOTCH NUMERATOR COEFFICIENTS =====\n');
+fprintf('\nNotch Numerator Coefficients:\n');
 disp(b_notch);
 
-fprintf('\n===== NOTCH DENOMINATOR COEFFICIENTS =====\n');
+fprintf('Notch Denominator Coefficients:\n');
 disp(a_notch);
 
-
-%% Step 10: Check Stability
-
-maxPole_notch = max(abs(pDigital_notch));
-
-fprintf('Maximum Pole Magnitude = %.8f\n',maxPole_notch);
+fprintf('Maximum Pole Magnitude = %.8f\n', ...
+        max(abs(pDigital_notch)));
 
 if all(abs(pDigital_notch)<1)
     fprintf('Notch Filter is STABLE.\n');
@@ -295,187 +228,189 @@ else
 end
 
 
-%% 3. CHEBYSHEV TYPE I LOW-PASS FILTER
-% Reduce High Frequency Muscle Noise
+%% 14. CHEBYSHEV TYPE I LOW-PASS FILTER
+% Reduce high-frequency muscle noise
 
 fprintf('\n========== CHEBYSHEV LOW-PASS FILTER ==========\n');
 
+Fp_lp = 100;
+Fstop_lp = 110;
 
-%% Step 1: Filter Specifications
+Rp_lp = 1;
+As_lp = 40;
 
-Fp_low = 100;
-Fstop_low = 110;
+%% 15. LOW-PASS PREWARPING
 
-Rp_low = 1;
-As_low = 40;
+Op = 2*Fs*tan(pi*Fp_lp/Fs);
+Os = 2*Fs*tan(pi*Fstop_lp/Fs);
 
+epsilon_lp = sqrt(10^(Rp_lp/10)-1);
 
-%% Step 2: Prewarping
+N_real_lp = acosh(sqrt((10^(As_lp/10)-1)/epsilon_lp^2)) ...
+            /acosh(Os/Op);
 
-Op_low = 2*Fs*tan(pi*Fp_low/Fs);
-Os_low = 2*Fs*tan(pi*Fstop_low/Fs);
+N_lp = ceil(N_real_lp);
 
+fprintf('Calculated Order = %.4f\n',N_real_lp);
+fprintf('Selected Order = %d\n',N_lp);
 
-%% Step 3: Calculate Chebyshev Order
+%% 16. LOW-PASS ANALOG PROTOTYPE POLES
 
-epsilon_low = sqrt(10^(Rp_low/10)-1);
+mu_lp = asinh(1/epsilon_lp)/N_lp;
 
-N_real_low = acosh(sqrt((10^(As_low/10)-1) ...
-                /epsilon_low^2)) / acosh(Os_low/Op_low);
+alpha_lp = sinh(mu_lp);
+beta_lp = cosh(mu_lp);
 
-N_low = ceil(N_real_low);
+pLP_lp = zeros(1,N_lp);
 
-fprintf('\n===== LOW-PASS FILTER ORDER =====\n');
-fprintf('Calculated Order = %.6f\n',N_real_low);
-fprintf('Selected Order = %d\n',N_low);
+for k = 1:N_lp
 
+    theta = (2*k-1)*pi/(2*N_lp);
 
-%% Step 4: Calculate Chebyshev Prototype Poles
-
-mu_low = asinh(1/epsilon_low)/N_low;
-
-alpha_low = sinh(mu_low);
-beta_low = cosh(mu_low);
-
-pLP_low = zeros(1,N_low);
-
-for k = 1:N_low
-
-    theta = (2*k-1)*pi/(2*N_low);
-
-    pLP_low(k) = -alpha_low*sin(theta) ...
-                 +1i*beta_low*cos(theta);
+    pLP_lp(k) = -alpha_lp*sin(theta) ...
+                +1i*beta_lp*cos(theta);
 
 end
 
+%% 17. SCALE LOW-PASS POLES
 
-%% Step 5: Scale Poles to Desired Cutoff
+pAnalog_lp = Op*pLP_lp;
 
-pAnalog_low = Op_low*pLP_low;
+%% 18. LOW-PASS BILINEAR TRANSFORMATION
 
+pDigital_lp = (C+pAnalog_lp)./(C-pAnalog_lp);
 
-%% Step 6: Bilinear Transformation
+zDigital_lp = -ones(1,N_lp);
 
-pDigital_low = (2*Fs+pAnalog_low)./(2*Fs-pAnalog_low);
+%% 19. LOW-PASS COEFFICIENTS
 
+a_low = real(polynomialFromRoots(pDigital_lp));
+b_low = real(polynomialFromRoots(zDigital_lp));
 
-%% Step 7: Calculate Digital Zeros
+% Normalize gain at DC
 
-zDigital_low = -ones(1,N_low);
+sumA = 0;
+sumB = 0;
 
-
-%% Step 8: Calculate Filter Coefficients
-
-b_low = real(manualPoly(zDigital_low));
-
-a_low = real(manualPoly(pDigital_low));
-
-
-%% Step 9: Normalize Gain at DC
-
-if mod(N_low,2)==0
-    targetGain_low = 10^(-Rp_low/20);
-else
-    targetGain_low = 1;
+for k = 1:length(a_low)
+    sumA = sumA+a_low(k);
+    sumB = sumB+b_low(k);
 end
 
-K_low = targetGain_low*sum(a_low)/sum(b_low);
-
+K_low = sumA/sumB;
 b_low = K_low*b_low;
 
-
-%% Step 10: Display Coefficients
-
-fprintf('\n===== LOW-PASS NUMERATOR COEFFICIENTS =====\n');
+fprintf('\nLow-Pass Numerator Coefficients:\n');
 disp(b_low);
 
-fprintf('\n===== LOW-PASS DENOMINATOR COEFFICIENTS =====\n');
+fprintf('Low-Pass Denominator Coefficients:\n');
 disp(a_low);
 
+fprintf('Maximum Pole Magnitude = %.8f\n', ...
+        max(abs(pDigital_lp)));
 
-%% Step 11: Check Stability
-
-maxPole_low = max(abs(pDigital_low));
-
-fprintf('Maximum Pole Magnitude = %.8f\n',maxPole_low);
-
-if all(abs(pDigital_low)<1)
+if all(abs(pDigital_lp)<1)
     fprintf('Low-Pass Filter is STABLE.\n');
 else
     fprintf('Low-Pass Filter is UNSTABLE.\n');
 end
 
 
-%% 4. APPLY FILTERS TO NOISY ECG SIGNAL
+%% 20. APPLY FILTERS TO ECG SIGNAL
 
 fprintf('\n========== APPLYING FILTERS TO ECG ==========\n');
 
-
 % Apply High-Pass Filter
-
 y_hp = manualIIR(x,b_hp,a_hp);
 
-
 % Apply Notch Filter
-
 y_notch = manualIIR(x,b_notch,a_notch);
 
-
 % Apply Low-Pass Filter
-
 y_low = manualIIR(x,b_low,a_low);
 
-
-% Apply All Three Filters in Cascade
-
+% Apply all filters in cascade
 y1 = manualIIR(x,b_hp,a_hp);
-
 y2 = manualIIR(y1,b_notch,a_notch);
-
 y_final = manualIIR(y2,b_low,a_low);
 
 
-%% 5. TIME VECTOR
+%% 21. MANUAL FREQUENCY RESPONSE
 
-L = length(x);
+freq = linspace(0,Fn,10000);
 
-t = (0:L-1)'/Fs;
+H_hp = manualFrequencyResponse(b_hp,a_hp,freq,Fs);
+H_notch = manualFrequencyResponse(b_notch,a_notch,freq,Fs);
+H_low = manualFrequencyResponse(b_low,a_low,freq,Fs);
 
-
-%% 6. PLOT INDIVIDUAL FILTER RESULTS
-
-figure;
-
-subplot(4,1,1);
-plot(t,x);
-title('Noisy ECG Signal');
-xlabel('Time (seconds)');
-ylabel('Amplitude');
-grid on;
-
-subplot(4,1,2);
-plot(t,y_hp);
-title('High-Pass Filter Output');
-xlabel('Time (seconds)');
-ylabel('Amplitude');
-grid on;
-
-subplot(4,1,3);
-plot(t,y_notch);
-title('Notch Filter Output');
-xlabel('Time (seconds)');
-ylabel('Amplitude');
-grid on;
-
-subplot(4,1,4);
-plot(t,y_low);
-title('Low-Pass Filter Output');
-xlabel('Time (seconds)');
-ylabel('Amplitude');
-grid on;
+mag_hp = 20*log10(abs(H_hp)+1e-12);
+mag_notch = 20*log10(abs(H_notch)+1e-12);
+mag_low = 20*log10(abs(H_low)+1e-12);
 
 
-%% 7. ORIGINAL VS FINAL FILTERED ECG
+%% 22. HIGH-PASS VALIDATION
+
+stopIndices = freq<=Fstop_hp;
+passIndices = freq>=Fp_hp;
+
+stopAtt_hp = -max(mag_hp(stopIndices));
+passRipple_hp = max(mag_hp(passIndices))-min(mag_hp(passIndices));
+
+fprintf('\n========== FILTER VALIDATION ==========\n');
+
+fprintf('\nHIGH-PASS FILTER\n');
+fprintf('Stopband Attenuation = %.4f dB\n',stopAtt_hp);
+fprintf('Passband Ripple = %.4f dB\n',passRipple_hp);
+
+if stopAtt_hp>=As_hp && passRipple_hp<=Rp_hp
+    fprintf('High-Pass specifications satisfied.\n');
+else
+    fprintf('High-Pass specifications NOT satisfied.\n');
+end
+
+
+%% 23. NOTCH VALIDATION
+
+stopIndices = freq>=Fs1 & freq<=Fs2;
+passIndices = freq<=Fp1 | freq>=Fp2;
+
+stopAtt_notch = -max(mag_notch(stopIndices));
+passRipple_notch = max(mag_notch(passIndices))-min(mag_notch(passIndices));
+
+fprintf('\nNOTCH FILTER\n');
+fprintf('Stopband Attenuation = %.4f dB\n',stopAtt_notch);
+fprintf('Passband Ripple = %.4f dB\n',passRipple_notch);
+
+if stopAtt_notch>=As_notch && passRipple_notch<=Rp_notch
+    fprintf('Notch specifications satisfied.\n');
+else
+    fprintf('Notch specifications NOT satisfied.\n');
+end
+
+
+%% 24. LOW-PASS VALIDATION
+
+stopIndices = freq>=Fstop_lp;
+passIndices = freq<=Fp_lp;
+
+stopAtt_low = -max(mag_low(stopIndices));
+passRipple_low = max(mag_low(passIndices))-min(mag_low(passIndices));
+
+fprintf('\nLOW-PASS FILTER\n');
+fprintf('Stopband Attenuation = %.4f dB\n',stopAtt_low);
+fprintf('Passband Ripple = %.4f dB\n',passRipple_low);
+
+if stopAtt_low>=As_lp && passRipple_low<=Rp_lp
+    fprintf('Low-Pass specifications satisfied.\n');
+else
+    fprintf('Low-Pass specifications NOT satisfied.\n');
+end
+
+
+%% 25. FINAL ECG COMPARISON
+
+N = length(x);
+t = (0:N-1)'/Fs;
 
 figure;
 
@@ -501,309 +436,33 @@ ylabel('Amplitude');
 grid on;
 
 
-%% 8. FREQUENCY RESPONSE OF ALL FILTERS
-
-freq = linspace(0,Fs/2,10000);
-
-[H_hp,mag_hp,phase_hp] = manualResponse(b_hp,a_hp,freq,Fs);
-
-[H_notch,mag_notch,phase_notch] = ...
-    manualResponse(b_notch,a_notch,freq,Fs);
-
-[H_low,mag_low,phase_low] = ...
-    manualResponse(b_low,a_low,freq,Fs);
-
-
-%% 9. MAGNITUDE RESPONSES
-
-figure;
-
-subplot(3,1,1);
-plot(freq,mag_hp);
-title('Chebyshev High-Pass Magnitude Response');
-xlabel('Frequency (Hz)');
-ylabel('Magnitude (dB)');
-grid on;
-
-subplot(3,1,2);
-plot(freq,mag_notch);
-title('Chebyshev Notch Magnitude Response');
-xlabel('Frequency (Hz)');
-ylabel('Magnitude (dB)');
-grid on;
-
-subplot(3,1,3);
-plot(freq,mag_low);
-title('Chebyshev Low-Pass Magnitude Response');
-xlabel('Frequency (Hz)');
-ylabel('Magnitude (dB)');
-grid on;
-
-
-%% 10. PHASE RESPONSES
-
-figure;
-
-subplot(3,1,1);
-plot(freq,phase_hp);
-title('High-Pass Phase Response');
-xlabel('Frequency (Hz)');
-ylabel('Phase (Degrees)');
-grid on;
-
-subplot(3,1,2);
-plot(freq,phase_notch);
-title('Notch Phase Response');
-xlabel('Frequency (Hz)');
-ylabel('Phase (Degrees)');
-grid on;
-
-subplot(3,1,3);
-plot(freq,phase_low);
-title('Low-Pass Phase Response');
-xlabel('Frequency (Hz)');
-ylabel('Phase (Degrees)');
-grid on;
-
-
-%% 11. IMPULSE AND STEP RESPONSES
-
-L_response = 500;
-
-impulse = zeros(L_response,1);
-impulse(1) = 1;
-
-stepInput = ones(L_response,1);
-
-
-% High-Pass
-
-impulse_hp = manualIIR(impulse,b_hp,a_hp);
-step_hp = manualIIR(stepInput,b_hp,a_hp);
-
-
-% Notch
-
-impulse_notch = manualIIR(impulse,b_notch,a_notch);
-step_notch = manualIIR(stepInput,b_notch,a_notch);
-
-
-% Low-Pass
-
-impulse_low = manualIIR(impulse,b_low,a_low);
-step_low = manualIIR(stepInput,b_low,a_low);
-
-
-figure;
-
-subplot(3,2,1);
-plot(0:L_response-1,impulse_hp);
-title('High-Pass Impulse Response');
-xlabel('Sample');
-ylabel('Amplitude');
-grid on;
-
-subplot(3,2,2);
-plot(0:L_response-1,step_hp);
-title('High-Pass Step Response');
-xlabel('Sample');
-ylabel('Amplitude');
-grid on;
-
-subplot(3,2,3);
-plot(0:L_response-1,impulse_notch);
-title('Notch Impulse Response');
-xlabel('Sample');
-ylabel('Amplitude');
-grid on;
-
-subplot(3,2,4);
-plot(0:L_response-1,step_notch);
-title('Notch Step Response');
-xlabel('Sample');
-ylabel('Amplitude');
-grid on;
-
-subplot(3,2,5);
-plot(0:L_response-1,impulse_low);
-title('Low-Pass Impulse Response');
-xlabel('Sample');
-ylabel('Amplitude');
-grid on;
-
-subplot(3,2,6);
-plot(0:L_response-1,step_low);
-title('Low-Pass Step Response');
-xlabel('Sample');
-ylabel('Amplitude');
-grid on;
-
-
-%% 12. POLE-ZERO PLOTS
-
-theta = linspace(0,2*pi,500);
-
-unitCircleX = cos(theta);
-unitCircleY = sin(theta);
-
-
-figure;
-
-subplot(1,3,1);
-
-plot(unitCircleX,unitCircleY,'--');
-hold on;
-
-plot(real(pDigital_hp),imag(pDigital_hp), ...
-     'x','MarkerSize',8);
-
-plot(real(zDigital_hp),imag(zDigital_hp), ...
-     'o','MarkerSize',8);
-
-title('High-Pass Pole-Zero Plot');
-xlabel('Real');
-ylabel('Imaginary');
-axis equal;
-grid on;
-legend('Unit Circle','Poles','Zeros');
-
-
-subplot(1,3,2);
-
-plot(unitCircleX,unitCircleY,'--');
-hold on;
-
-plot(real(pDigital_notch),imag(pDigital_notch), ...
-     'x','MarkerSize',8);
-
-plot(real(zDigital_notch),imag(zDigital_notch), ...
-     'o','MarkerSize',8);
-
-title('Notch Pole-Zero Plot');
-xlabel('Real');
-ylabel('Imaginary');
-axis equal;
-grid on;
-legend('Unit Circle','Poles','Zeros');
-
-
-subplot(1,3,3);
-
-plot(unitCircleX,unitCircleY,'--');
-hold on;
-
-plot(real(pDigital_low),imag(pDigital_low), ...
-     'x','MarkerSize',8);
-
-plot(real(zDigital_low),imag(zDigital_low), ...
-     'o','MarkerSize',8);
-
-title('Low-Pass Pole-Zero Plot');
-xlabel('Real');
-ylabel('Imaginary');
-axis equal;
-grid on;
-legend('Unit Circle','Poles','Zeros');
-
-
-%% 13. FILTER SPECIFICATION VALIDATION
-
-% High-Pass validation
-
-stopIndices_hp = freq <= Fstop;
-passIndices_hp = freq >= Fp;
-
-stopMagnitude_hp = mag_hp(stopIndices_hp);
-passMagnitude_hp = mag_hp(passIndices_hp);
-
-stopAttenuation_hp = -max(stopMagnitude_hp);
-
-passRipple_hp = max(passMagnitude_hp)-min(passMagnitude_hp);
-
-
-% Notch validation
-
-stopIndices_notch = freq >= Fstop1 & freq <= Fstop2;
-
-passIndices_notch = freq <= Fp1 | freq >= Fp2;
-
-stopMagnitude_notch = mag_notch(stopIndices_notch);
-passMagnitude_notch = mag_notch(passIndices_notch);
-
-stopAttenuation_notch = -max(stopMagnitude_notch);
-
-passRipple_notch = max(passMagnitude_notch) ...
-                   -min(passMagnitude_notch);
-
-
-% Low-Pass validation
-
-passIndices_low = freq <= Fp_low;
-stopIndices_low = freq >= Fstop_low;
-
-passMagnitude_low = mag_low(passIndices_low);
-stopMagnitude_low = mag_low(stopIndices_low);
-
-stopAttenuation_low = -max(stopMagnitude_low);
-
-passRipple_low = max(passMagnitude_low)-min(passMagnitude_low);
-
-
-%% Display Validation Results
-
-fprintf('\n========== FILTER VALIDATION ==========\n');
-
-fprintf('\nHIGH-PASS FILTER\n');
-fprintf('Stopband Attenuation = %.4f dB\n',stopAttenuation_hp);
-fprintf('Passband Ripple = %.4f dB\n',passRipple_hp);
-
-fprintf('\nNOTCH FILTER\n');
-fprintf('Stopband Attenuation = %.4f dB\n',stopAttenuation_notch);
-fprintf('Passband Ripple = %.4f dB\n',passRipple_notch);
-
-fprintf('\nLOW-PASS FILTER\n');
-fprintf('Stopband Attenuation = %.4f dB\n',stopAttenuation_low);
-fprintf('Passband Ripple = %.4f dB\n',passRipple_low);
-
-
-%% 14. MANUAL IIR FILTER FUNCTION
+%% 26. MANUAL IIR FILTER FUNCTION
 
 function y = manualIIR(x,b,a)
 
-    x = x(:).';
-    b = b(:).';
-    a = a(:).';
+    x = x(:);
 
     L = length(x);
-
-    y = zeros(1,L);
+    y = zeros(L,1);
 
     for n = 1:L
-
-        % Feedforward
 
         for k = 1:length(b)
 
             idx = n-k+1;
 
-            if idx > 0
-
+            if idx>0
                 y(n) = y(n)+b(k)*x(idx);
-
             end
 
         end
-
-        % Feedback
 
         for k = 2:length(a)
 
             idx = n-k+1;
 
-            if idx > 0
-
+            if idx>0
                 y(n) = y(n)-a(k)*y(idx);
-
             end
 
         end
@@ -812,18 +471,16 @@ function y = manualIIR(x,b,a)
 
     end
 
-    y = y(:);
-
 end
 
 
-%% 15. MANUAL POLYNOMIAL COEFFICIENT CALCULATION
+%% 27. MANUAL POLYNOMIAL FROM ROOTS
 
-function coefficients = manualPoly(rootsArray)
+function coefficients = polynomialFromRoots(r)
 
     coefficients = 1;
 
-    for k = 1:length(rootsArray)
+    for k = 1:length(r)
 
         newCoefficients = zeros(1,length(coefficients)+1);
 
@@ -833,8 +490,7 @@ function coefficients = manualPoly(rootsArray)
                 newCoefficients(j)+coefficients(j);
 
             newCoefficients(j+1) = ...
-                newCoefficients(j+1) ...
-                -rootsArray(k)*coefficients(j);
+                newCoefficients(j+1)-r(k)*coefficients(j);
 
         end
 
@@ -845,10 +501,9 @@ function coefficients = manualPoly(rootsArray)
 end
 
 
-%% 16. MANUAL FREQUENCY RESPONSE CALCULATION
+%% 28. MANUAL FREQUENCY RESPONSE FUNCTION
 
-function [H,magnitudeDB,phaseDegree] = ...
-    manualResponse(b,a,freq,Fs)
+function H = manualFrequencyResponse(b,a,freq,Fs)
 
     H = zeros(1,length(freq));
 
@@ -877,9 +532,6 @@ function [H,magnitudeDB,phaseDegree] = ...
 
     end
 
-    magnitudeDB = 20*log10(abs(H)+eps);
-
-    phaseDegree = unwrap(angle(H))*180/pi;
-
 end
+
 
