@@ -1,91 +1,46 @@
+%% ========================================================================
+%  SECTION 0: INITIALIZATION & LOAD DATA
+%  ========================================================================
 clear;
 clc;
 close all;
 
-load_noisy_signal;
+load_noisy_signal;                                      % Loads x (noisy ECG), reference (clean ECG), Fs (360 Hz)
 x = x(:);
 reference = reference(:);
 N_sig = length(x);
 t = (0:N_sig-1)' / Fs;
 
-K = 2 * Fs;
+%% ========================================================================
+%  SECTION 1: STAGE 1 - LOW-PASS BUTTERWORTH FILTER (fc = 100 Hz, N = 4)
+%  ========================================================================
+fc_lp = 100;                                            % Cutoff frequency (Hz)
+N_lp  = 4;                                              % Filter order
 
-
-%  STAGE 1: LOW-PASS BUTTERWORTH FILTER (fc = 100 Hz, N = 4)
-
-fc_lp = 100;
-N_lp  = 4;
-
-k_lp = 1:N_lp;
-p_proto_lp = exp(1j * pi * (2*k_lp + N_lp - 1) / (2*N_lp));
-Wc_lp = K * tan(pi * fc_lp / Fs);
-p_s_lp = Wc_lp * p_proto_lp;
-
-z_d_lp = -ones(1, N_lp);
-p_d_lp = (K + p_s_lp) ./ (K - p_s_lp);
-
-b_lp = real(poly(z_d_lp));
-a_lp = real(poly(p_d_lp));
-b_lp = b_lp * (sum(a_lp) / sum(b_lp));
-
-y_lp = custom_iir_filter(b_lp, a_lp, x);
-
-
-%  STAGE 2: HIGH-PASS BUTTERWORTH FILTER (fc = 0.5 Hz, N = 2)
-
-fc_hp = 0.5;
-N_hp  = 2;
-
-k_hp = 1:N_hp;
-p_proto_hp = exp(1j * pi * (2*k_hp + N_hp - 1) / (2*N_hp));
-Wc_hp = K * tan(pi * fc_hp / Fs);
-p_s_hp = Wc_hp ./ p_proto_hp;
-
-z_d_hp = ones(1, N_hp);
-p_d_hp = (K + p_s_hp) ./ (K - p_s_hp);
-
-b_hp = real(poly(z_d_hp));
-a_hp = real(poly(p_d_hp));
-alt = (-1).^(0:N_hp);
-b_hp = b_hp * (sum(a_hp .* alt) / sum(b_hp .* alt));
-
-y_hp = custom_iir_filter(b_hp, a_hp, y_lp);
-
-
-%  STAGE 3: BANDSTOP (NOTCH) BUTTERWORTH FILTER (48.5 - 51.5 Hz, N = 2)
-
-fc1_bs = 48.5;                                              
-fc2_bs = 51.5;                                              
-N_bs   = 2;                                                 
-
-k_bs = 1:N_bs;
-p_proto_bs = exp(1j * pi * (2*k_bs + N_bs - 1) / (2*N_bs));
-W1 = K * tan(pi * fc1_bs / Fs);                             
-W2 = K * tan(pi * fc2_bs / Fs);                            
-W0 = sqrt(W1 * W2);                                         
-BW = W2 - W1;                                               
-
-
-p_s_bs = [];
-for i = 1:N_bs
-    term = (BW ./ p_proto_bs(i)) / 2;
-    r = sqrt(term^2 - W0^2);
-    p_s_bs = [p_s_bs, term + r, term - r];                  
-end
-
-
-z_s_bs = repmat([1j*W0, -1j*W0], 1, N_bs);
-z_d_bs = (K + z_s_bs) ./ (K - z_s_bs);
-p_d_bs = (K + p_s_bs) ./ (K - p_s_bs);
-
-b_bs = real(poly(z_d_bs));
-a_bs = real(poly(p_d_bs));
-b_bs = b_bs * (sum(a_bs) / sum(b_bs));                      % Normalize DC gain (z = 1) to 1
-
-y_bs = custom_iir_filter(b_bs, a_bs, y_hp);
+[b_lp, a_lp] = butter(N_lp, fc_lp / (Fs/2), 'low');     % Design LPF
+y_lp = filter(b_lp, a_lp, x);                           % Apply LPF to noisy ECG
 
 %% ========================================================================
-%  PERFORMANCE METRICS (Trim first 1.5 s transient)
+%  SECTION 2: STAGE 2 - HIGH-PASS BUTTERWORTH FILTER (fc = 0.5 Hz, N = 2)
+%  ========================================================================
+fc_hp = 0.5;                                            % Cutoff frequency (Hz)
+N_hp  = 2;                                              % Filter order
+
+[b_hp, a_hp] = butter(N_hp, fc_hp / (Fs/2), 'high');    % Design HPF
+y_hp = filter(b_hp, a_hp, y_lp);                        % Cascade onto Stage 1 output
+
+%% ========================================================================
+%  SECTION 3: STAGE 3 - BANDSTOP (NOTCH) BUTTERWORTH (48.5 - 51.5 Hz, N = 2)
+%  ========================================================================
+fc1_bs = 48.5;                                          % Lower cutoff frequency (Hz)
+fc2_bs = 51.5;                                          % Upper cutoff frequency (Hz)
+N_bs   = 2;                                             % Prototype order 2 -> 4th-order bandstop
+
+[b_bs, a_bs] = butter(N_bs, [fc1_bs, fc2_bs] / (Fs/2), 'stop');  % Design BSF
+y_bs = filter(b_bs, a_bs, y_hp);                        % Cascade onto Stage 2 output
+
+%% ========================================================================
+%  SECTION 4: PERFORMANCE METRICS (TRIM FIRST 1.5 s TRANSIENT)
 %  ========================================================================
 skip = round(1.5 * Fs);
 ref_ss   = reference(skip+1:end);
@@ -110,14 +65,14 @@ fprintf('Output SNR:      %.2f dB (RMSE: %.4f mV)\n', snr_out, rmse_out);
 fprintf('SNR Improvement: +%.2f dB\n', snr_imp);
 
 %% ========================================================================
-%  6-POINT VERIFICATION & PLOTS FOR ALL THREE STAGES
+%  SECTION 5: 6-POINT VERIFICATION & PLOTS FOR ALL THREE STAGES
 %  ========================================================================
 verify_filter('Low-Pass (100 Hz, N=4)', 'LPF', b_lp, a_lp, Fs, [0, 180], 40, fc_lp);
 verify_filter('High-Pass (0.5 Hz, N=2)', 'HPF', b_hp, a_hp, Fs, [0, 5], 360, fc_hp);
 verify_filter('Bandstop (48.5-51.5 Hz, N=4)', 'BSF', b_bs, a_bs, Fs, [35, 65], 200, 50);
 
 %% ========================================================================
-%  FINAL BEFORE vs. AFTER COMPARISON (TIME DOMAIN & FFT SPECTRUM)
+%  SECTION 6: TIME-DOMAIN COMPARISON
 %  ========================================================================
 idx = 1:min(round(4 * Fs), length(t_ss));
 
@@ -138,7 +93,10 @@ plot(t_ss(idx), out_ss(idx), 'g', 'LineWidth', 1.2);
 title(sprintf('Butterworth Denoised ECG (Output SNR = %.2f dB, Improvement = +%.2f dB)', snr_out, snr_imp));
 xlabel('Time (s)'); ylabel('Amplitude (mV)'); grid on;
 
-Fvec = linspace(-Fs/2, Fs/2, length(ref_ss));
+%% ========================================================================
+%  SECTION 7: FFT SPECTRUM COMPARISON
+%  ========================================================================
+Fvec      = linspace(-Fs/2, Fs/2, length(ref_ss));
 REF_mag   = abs(fftshift(fft(ref_ss))) / length(ref_ss);
 NOISY_mag = abs(fftshift(fft(noisy_ss))) / length(ref_ss);
 OUT_mag   = abs(fftshift(fft(out_ss))) / length(ref_ss);
@@ -153,44 +111,59 @@ title('FFT Spectrum: Clean vs. Noisy vs. Cascaded Butterworth Output');
 legend('Noisy ECG', 'Clean Reference', 'Butterworth Denoised', 'Location', 'northeast');
 
 %% ========================================================================
-%  HELPER FUNCTIONS (ZERO TOOLBOX CALLS)
+%  SECTION 8: WELCH PSD COMPARISON (pwelch)
 %  ========================================================================
-function y = custom_iir_filter(b, a, x)
-    b = b(:) / a(1);
-    a = a(:) / a(1);
-    x = x(:);
-    Nx = length(x);
-    Nb = length(b);
-    Na = length(a);
-    y = zeros(Nx, 1);
-    for n = 1:Nx
-        acc = 0;
-        for i = 1:min(Nb, n)
-            acc = acc + b(i) * x(n - i + 1);
-        end
-        for i = 2:min(Na, n)
-            acc = acc - a(i) * y(n - i + 1);
-        end
-        y(n) = acc;
-    end
-end
+win_len = 2048;
+overlap = 1024;
+nfft    = 4096;
 
+[P_ref,   f_psd] = pwelch(ref_ss,   win_len, overlap, nfft, Fs);
+[P_noisy, ~]     = pwelch(noisy_ss, win_len, overlap, nfft, Fs);
+[P_out,   ~]     = pwelch(out_ss,   win_len, overlap, nfft, Fs);
+
+figure('Name', 'Welch PSD Comparison', 'Position', [140 120 950 450]);
+plot(f_psd, 10*log10(P_noisy + eps), 'r', 'LineWidth', 1.0); hold on;
+plot(f_psd, 10*log10(P_ref   + eps), 'c', 'LineWidth', 1.3);
+plot(f_psd, 10*log10(P_out   + eps), 'g', 'LineWidth', 1.2);
+xlim([0, Fs/2]); grid on;
+xlabel('Frequency (Hz)'); ylabel('Power / Frequency (dB/Hz)');
+title('Welch PSD: Clean vs. Noisy vs. Cascaded Butterworth Output');
+legend('Noisy ECG', 'Clean Reference', 'Butterworth Denoised', 'Location', 'northeast');
+
+%% ========================================================================
+%  SECTION 9: SPECTROGRAM (STFT) COMPARISON
+%  ========================================================================
+stft_win  = 256;
+stft_ovlp = 128;
+stft_nfft = 512;
+
+figure('Name', 'STFT Spectrogram Comparison', 'Position', [160 100 1000 680]);
+
+subplot(2, 1, 1);
+spectrogram(noisy_ss, stft_win, stft_ovlp, stft_nfft, Fs, 'yaxis');
+title('Spectrogram - Noisy ECG (50 Hz Line + >100 Hz EMG + Baseline)');
+
+subplot(2, 1, 2);
+spectrogram(out_ss, stft_win, stft_ovlp, stft_nfft, Fs, 'yaxis');
+title('Spectrogram - Cascaded Butterworth Denoised ECG');
+
+%% ========================================================================
+%  SECTION 10: VERIFICATION HELPER FUNCTION
+%  ========================================================================
 function verify_filter(label, ftype, b, a, Fs, xlimRange, L, f_check)
     fprintf('\n=== %s Verification ===\n', label);
-    fprintf('Design Method: Analog Prototype + Pre-warping + Bilinear Transform\n');
+    fprintf('Design Method: Built-in butter() (Analog Prototype + Bilinear Transform)\n');
     fprintf('Numerator (b):\n'); disp(b);
     fprintf('Denominator (a):\n'); disp(a);
 
-    f_resp = linspace(0, Fs/2, 4096);
-    ejw = exp(-1j * 2 * pi * f_resp / Fs);
-    H = polyval(b, ejw) ./ polyval(a, ejw);
+    [H, f_resp] = freqz(b, a, 4096, Fs);
     mag_dB = 20 * log10(abs(H) + eps);
     phase_deg = unwrap(angle(H)) * (180 / pi);
 
-    delta = [1; zeros(L-1, 1)];
-    u     = ones(L, 1);
-    h_imp  = custom_iir_filter(b, a, delta);
-    s_step = custom_iir_filter(b, a, u);
+    delta  = [1; zeros(L-1, 1)];
+    u      = ones(L, 1);
+    h_imp  = filter(b, a, delta);
+    s_step = filter(b, a, u);
 
     z_vals = roots(b);
     p_vals = roots(a);
