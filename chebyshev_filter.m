@@ -3,9 +3,9 @@ clc;
 close all;
 
 %% 1. CHECK LOADED ECG DATA
-
 % Run load_noisy_signal.m before running this file.
 % Required variables: x, reference, Fs
+% Needs the Signal Processing Toolbox.
 
 if ~exist('x','var') || ~exist('reference','var') || ~exist('Fs','var')
     error('Run load_noisy_signal.m first.');
@@ -19,519 +19,214 @@ if length(x) ~= length(reference)
 end
 
 Fn = Fs/2;
+N  = length(x);
+t  = (0:N-1)'/Fs;
 
-%% 2. CHEBYSHEV TYPE I HIGH-PASS FILTER
-% Remove baseline wander below 0.3 Hz
-% Passband starts at 0.5 Hz
+%% 2. HIGH-PASS (baseline wander)
+Fp_hp = 0.5;   Fstop_hp = 0.3;
+Rp_hp = 1;     As_hp = 40;
 
-fprintf('\n========== CHEBYSHEV HIGH-PASS FILTER ==========\n');
+[N_hp, Wn_hp] = cheb1ord(Fp_hp/Fn, Fstop_hp/Fn, Rp_hp, As_hp);
+[z, p, k]     = cheby1(N_hp, Rp_hp, Wn_hp, 'high');
+sos_hp        = zp2sos(z, p, k);
+p_hp = p;  z_hp = z;
 
-Fp_hp = 0.5;
-Fstop_hp = 0.3;
+%% 3. BAND-STOP / NOTCH (50 Hz power line)
+Fp_bs = [48 52];   Fstop_bs = [49 51];
+Rp_bs = 1;         As_bs = 40;
 
-Rp_hp = 1;
-As_hp = 40;
+[N_bs, Wn_bs] = cheb1ord(Fp_bs/Fn, Fstop_bs/Fn, Rp_bs, As_bs);
+[z, p, k]     = cheby1(N_bs, Rp_bs, Wn_bs, 'stop');
+sos_bs        = zp2sos(z, p, k);
+p_bs = p;  z_bs = z;
 
-OmegaP = 2*Fs*tan(pi*Fp_hp/Fs);
-OmegaS = 2*Fs*tan(pi*Fstop_hp/Fs);
+%% 4. LOW-PASS (muscle noise)
+Fp_lp = 100;   Fstop_lp = 110;
+Rp_lp = 1;     As_lp = 40;
 
-epsilon_hp = sqrt(10^(Rp_hp/10)-1);
+[N_lp, Wn_lp] = cheb1ord(Fp_lp/Fn, Fstop_lp/Fn, Rp_lp, As_lp);
+[z, p, k]     = cheby1(N_lp, Rp_lp, Wn_lp, 'low');
+sos_lp        = zp2sos(z, p, k);
+p_lp = p;  z_lp = z;
 
-N_real_hp = acosh(sqrt((10^(As_hp/10)-1)/epsilon_hp^2)) ...
-            / acosh(OmegaP/OmegaS);
+%% 5. ORDERS AND STABILITY
+% For 'stop', the digital filter order is 2*N_bs
+names  = {'High-Pass', 'Band-Stop', 'Low-Pass'};
+orders = [N_hp, 2*N_bs, N_lp];
+poles  = {p_hp, p_bs, p_lp};
+soses  = {sos_hp, sos_bs, sos_lp};
 
-N_hp = ceil(N_real_hp);
-
-fprintf('Calculated Order = %.4f\n',N_real_hp);
-fprintf('Selected Order = %d\n',N_hp);
-
-%% 3. HIGH-PASS ANALOG POLES
-
-mu_hp = asinh(1/epsilon_hp)/N_hp;
-
-alpha_hp = sinh(mu_hp);
-beta_hp = cosh(mu_hp);
-
-pLP_hp = zeros(1,N_hp);
-
-for k = 1:N_hp
-
-    theta = (2*k-1)*pi/(2*N_hp);
-
-    pLP_hp(k) = -alpha_hp*sin(theta) ...
-                + 1i*beta_hp*cos(theta);
-
+for i = 1:3
+    fprintf('\n===== CHEBYSHEV %s =====\n', upper(names{i}));
+    fprintf('Filter order = %d\n', orders(i));
+    fprintf('Maximum pole magnitude = %.8f\n', max(abs(poles{i})));
+    if all(abs(poles{i}) < 1)
+        fprintf('Filter is STABLE.\n');
+    else
+        fprintf('Filter is UNSTABLE.\n');
+    end
+    disp('Second-order sections [b0 b1 b2 a0 a1 a2]:');
+    disp(soses{i});
 end
 
-%% 4. LOW-PASS TO HIGH-PASS TRANSFORMATION
-
-pAnalog_hp = OmegaP./pLP_hp;
-
-%% 5. BILINEAR TRANSFORMATION
-
-C = 2*Fs;
-
-pDigital_hp = (C+pAnalog_hp)./(C-pAnalog_hp);
-
-zDigital_hp = ones(1,N_hp);
-
-%% 6. HIGH-PASS COEFFICIENTS
-
-a_hp = polynomialFromRoots(pDigital_hp);
-b_hp = polynomialFromRoots(zDigital_hp);
-
-% Normalize gain at Nyquist frequency
-
-gain_hp = 1;
-
-for k = 1:length(pDigital_hp)
-    gain_hp = gain_hp*(1+pDigital_hp(k));
-end
-
-K_hp = real(gain_hp)/(2^N_hp);
-
-b_hp = K_hp*b_hp;
-a_hp = real(a_hp);
-b_hp = real(b_hp);
-
-fprintf('\nHigh-Pass Numerator Coefficients:\n');
-disp(b_hp);
-
-fprintf('High-Pass Denominator Coefficients:\n');
-disp(a_hp);
-
-fprintf('Maximum Pole Magnitude = %.8f\n',max(abs(pDigital_hp)));
-
-if all(abs(pDigital_hp)<1)
-    fprintf('High-Pass Filter is STABLE.\n');
-else
-    fprintf('High-Pass Filter is UNSTABLE.\n');
-end
-
-
-%% 7. CHEBYSHEV TYPE I NOTCH FILTER
-% Remove power-line interference around 50 Hz
-
-fprintf('\n========== CHEBYSHEV NOTCH FILTER ==========\n');
-
-Fp1 = 48;
-Fs1 = 49;
-Fs2 = 51;
-Fp2 = 52;
-
-Rp_notch = 1;
-As_notch = 40;
-
-%% 8. NOTCH PREWARPING
-
-Op1 = 2*Fs*tan(pi*Fp1/Fs);
-Os1 = 2*Fs*tan(pi*Fs1/Fs);
-Os2 = 2*Fs*tan(pi*Fs2/Fs);
-Op2 = 2*Fs*tan(pi*Fp2/Fs);
-
-B = Op2-Op1;
-O0 = sqrt(Op1*Op2);
-
-Wls1 = B*Os1/abs(O0^2-Os1^2);
-Wls2 = B*Os2/abs(O0^2-Os2^2);
-
-Wls = min(Wls1,Wls2);
-
-%% 9. NOTCH FILTER ORDER
-
-epsilon_notch = sqrt(10^(Rp_notch/10)-1);
-
-N_real_notch = acosh(sqrt((10^(As_notch/10)-1) ...
-                  /epsilon_notch^2))/acosh(Wls);
-
-N_notch = ceil(N_real_notch);
-
-fprintf('Prototype Order = %d\n',N_notch);
-fprintf('Final Notch Order = %d\n',2*N_notch);
-
-%% 10. NOTCH ANALOG PROTOTYPE POLES
-
-mu_notch = asinh(1/epsilon_notch)/N_notch;
-
-alpha_notch = sinh(mu_notch);
-beta_notch = cosh(mu_notch);
-
-pLP_notch = zeros(1,N_notch);
-
-for k = 1:N_notch
-
-    theta = (2*k-1)*pi/(2*N_notch);
-
-    pLP_notch(k) = -alpha_notch*sin(theta) ...
-                   +1i*beta_notch*cos(theta);
-
-end
-
-%% 11. LOW-PASS TO BAND-STOP TRANSFORMATION
-
-pAnalog_notch = zeros(1,2*N_notch);
-
-for k = 1:N_notch
-
-    p = pLP_notch(k);
-
-    discriminant = B^2-4*p^2*O0^2;
-
-    pAnalog_notch(2*k-1) = ...
-        (B+sqrt(discriminant))/(2*p);
-
-    pAnalog_notch(2*k) = ...
-        (B-sqrt(discriminant))/(2*p);
-
-end
-
-zAnalog_notch = [1i*O0*ones(1,N_notch), ...
-                -1i*O0*ones(1,N_notch)];
-
-%% 12. NOTCH BILINEAR TRANSFORMATION
-
-pDigital_notch = (C+pAnalog_notch)./(C-pAnalog_notch);
-
-zDigital_notch = (C+zAnalog_notch)./(C-zAnalog_notch);
-
-%% 13. NOTCH COEFFICIENTS
-
-a_notch = real(polynomialFromRoots(pDigital_notch));
-b_notch = real(polynomialFromRoots(zDigital_notch));
-
-% Normalize gain at DC
-
-sumA = 0;
-sumB = 0;
-
-for k = 1:length(a_notch)
-    sumA = sumA+a_notch(k);
-    sumB = sumB+b_notch(k);
-end
-
-K_notch = sumA/sumB;
-b_notch = K_notch*b_notch;
-
-fprintf('\nNotch Numerator Coefficients:\n');
-disp(b_notch);
-
-fprintf('Notch Denominator Coefficients:\n');
-disp(a_notch);
-
-fprintf('Maximum Pole Magnitude = %.8f\n', ...
-        max(abs(pDigital_notch)));
-
-if all(abs(pDigital_notch)<1)
-    fprintf('Notch Filter is STABLE.\n');
-else
-    fprintf('Notch Filter is UNSTABLE.\n');
-end
-
-
-%% 14. CHEBYSHEV TYPE I LOW-PASS FILTER
-% Reduce high-frequency muscle noise
-
-fprintf('\n========== CHEBYSHEV LOW-PASS FILTER ==========\n');
-
-Fp_lp = 100;
-Fstop_lp = 110;
-
-Rp_lp = 1;
-As_lp = 40;
-
-%% 15. LOW-PASS PREWARPING
-
-Op = 2*Fs*tan(pi*Fp_lp/Fs);
-Os = 2*Fs*tan(pi*Fstop_lp/Fs);
-
-epsilon_lp = sqrt(10^(Rp_lp/10)-1);
-
-N_real_lp = acosh(sqrt((10^(As_lp/10)-1)/epsilon_lp^2)) ...
-            /acosh(Os/Op);
-
-N_lp = ceil(N_real_lp);
-
-fprintf('Calculated Order = %.4f\n',N_real_lp);
-fprintf('Selected Order = %d\n',N_lp);
-
-%% 16. LOW-PASS ANALOG PROTOTYPE POLES
-
-mu_lp = asinh(1/epsilon_lp)/N_lp;
-
-alpha_lp = sinh(mu_lp);
-beta_lp = cosh(mu_lp);
-
-pLP_lp = zeros(1,N_lp);
-
-for k = 1:N_lp
-
-    theta = (2*k-1)*pi/(2*N_lp);
-
-    pLP_lp(k) = -alpha_lp*sin(theta) ...
-                +1i*beta_lp*cos(theta);
-
-end
-
-%% 17. SCALE LOW-PASS POLES
-
-pAnalog_lp = Op*pLP_lp;
-
-%% 18. LOW-PASS BILINEAR TRANSFORMATION
-
-pDigital_lp = (C+pAnalog_lp)./(C-pAnalog_lp);
-
-zDigital_lp = -ones(1,N_lp);
-
-%% 19. LOW-PASS COEFFICIENTS
-
-a_low = real(polynomialFromRoots(pDigital_lp));
-b_low = real(polynomialFromRoots(zDigital_lp));
-
-% Normalize gain at DC
-
-sumA = 0;
-sumB = 0;
-
-for k = 1:length(a_low)
-    sumA = sumA+a_low(k);
-    sumB = sumB+b_low(k);
-end
-
-K_low = sumA/sumB;
-b_low = K_low*b_low;
-
-fprintf('\nLow-Pass Numerator Coefficients:\n');
-disp(b_low);
-
-fprintf('Low-Pass Denominator Coefficients:\n');
-disp(a_low);
-
-fprintf('Maximum Pole Magnitude = %.8f\n', ...
-        max(abs(pDigital_lp)));
-
-if all(abs(pDigital_lp)<1)
-    fprintf('Low-Pass Filter is STABLE.\n');
-else
-    fprintf('Low-Pass Filter is UNSTABLE.\n');
-end
-
-
-%% 20. APPLY FILTERS TO ECG SIGNAL
-
-fprintf('\n========== APPLYING FILTERS TO ECG ==========\n');
-
-% Apply High-Pass Filter
-y_hp = manualIIR(x,b_hp,a_hp);
-
-% Apply Notch Filter
-y_notch = manualIIR(x,b_notch,a_notch);
-
-% Apply Low-Pass Filter
-y_low = manualIIR(x,b_low,a_low);
-
-% Apply all filters in cascade
-y1 = manualIIR(x,b_hp,a_hp);
-y2 = manualIIR(y1,b_notch,a_notch);
-y_final = manualIIR(y2,b_low,a_low);
-
-
-%% 21. MANUAL FREQUENCY RESPONSE
-
-freq = linspace(0,Fn,10000);
-
-H_hp = manualFrequencyResponse(b_hp,a_hp,freq,Fs);
-H_notch = manualFrequencyResponse(b_notch,a_notch,freq,Fs);
-H_low = manualFrequencyResponse(b_low,a_low,freq,Fs);
-
-mag_hp = 20*log10(abs(H_hp)+1e-12);
-mag_notch = 20*log10(abs(H_notch)+1e-12);
-mag_low = 20*log10(abs(H_low)+1e-12);
-
-
-%% 22. HIGH-PASS VALIDATION
-
-stopIndices = freq<=Fstop_hp;
-passIndices = freq>=Fp_hp;
-
-stopAtt_hp = -max(mag_hp(stopIndices));
-passRipple_hp = max(mag_hp(passIndices))-min(mag_hp(passIndices));
-
-fprintf('\n========== FILTER VALIDATION ==========\n');
-
-fprintf('\nHIGH-PASS FILTER\n');
-fprintf('Stopband Attenuation = %.4f dB\n',stopAtt_hp);
-fprintf('Passband Ripple = %.4f dB\n',passRipple_hp);
-
-if stopAtt_hp>=As_hp && passRipple_hp<=Rp_hp
-    fprintf('High-Pass specifications satisfied.\n');
-else
-    fprintf('High-Pass specifications NOT satisfied.\n');
-end
-
-
-%% 23. NOTCH VALIDATION
-
-stopIndices = freq>=Fs1 & freq<=Fs2;
-passIndices = freq<=Fp1 | freq>=Fp2;
-
-stopAtt_notch = -max(mag_notch(stopIndices));
-passRipple_notch = max(mag_notch(passIndices))-min(mag_notch(passIndices));
-
-fprintf('\nNOTCH FILTER\n');
-fprintf('Stopband Attenuation = %.4f dB\n',stopAtt_notch);
-fprintf('Passband Ripple = %.4f dB\n',passRipple_notch);
-
-if stopAtt_notch>=As_notch && passRipple_notch<=Rp_notch
-    fprintf('Notch specifications satisfied.\n');
-else
-    fprintf('Notch specifications NOT satisfied.\n');
-end
-
-
-%% 24. LOW-PASS VALIDATION
-
-stopIndices = freq>=Fstop_lp;
-passIndices = freq<=Fp_lp;
-
-stopAtt_low = -max(mag_low(stopIndices));
-passRipple_low = max(mag_low(passIndices))-min(mag_low(passIndices));
-
-fprintf('\nLOW-PASS FILTER\n');
-fprintf('Stopband Attenuation = %.4f dB\n',stopAtt_low);
-fprintf('Passband Ripple = %.4f dB\n',passRipple_low);
-
-if stopAtt_low>=As_lp && passRipple_low<=Rp_lp
-    fprintf('Low-Pass specifications satisfied.\n');
-else
-    fprintf('Low-Pass specifications NOT satisfied.\n');
-end
-
-
-%% 25. FINAL ECG COMPARISON
-
-N = length(x);
-t = (0:N-1)'/Fs;
-
-figure;
-
+%% 6. APPLY FILTERS (cascade)
+y1      = sosfilt(sos_hp, x);
+y2      = sosfilt(sos_bs, y1);
+y_final = sosfilt(sos_lp, y2);
+
+%% 7. VALIDATION
+freq = linspace(0, Fn, 10000);
+mag  = @(sos) 20*log10(abs(freqz(sos, freq, Fs)) + 1e-12);
+
+checkSpecs('HIGH-PASS', mag(sos_hp), freq >= Fp_hp, freq <= Fstop_hp, Rp_hp, As_hp);
+checkSpecs('BAND-STOP', mag(sos_bs), freq <= Fp_bs(1) | freq >= Fp_bs(2), ...
+           freq >= Fstop_bs(1) & freq <= Fstop_bs(2), Rp_bs, As_bs);
+checkSpecs('LOW-PASS',  mag(sos_lp), freq <= Fp_lp, freq >= Fstop_lp, Rp_lp, As_lp);
+
+%% 8. SNR AND RMSE
+snrdB  = @(s) 10*log10(sum(reference.^2) / sum((s - reference).^2));
+rmse   = @(s) sqrt(mean((s - reference).^2));
+snr_in  = snrdB(x);
+snr_out = snrdB(y_final);
+
+fprintf('\nInput  SNR = %.2f dB, RMSE = %.4f mV\n', snr_in,  rmse(x));
+fprintf('Output SNR = %.2f dB, RMSE = %.4f mV\n', snr_out, rmse(y_final));
+fprintf('SNR improvement = %+.2f dB\n', snr_out - snr_in);
+
+%% FIGURE 1: ORIGINAL vs NOISY
+figure('Name', 'Original vs Noisy ECG');
+subplot(2,1,1);
+plot(t, reference, 'c'); grid on; xlim([0 4]);
+title('Original Clean ECG Signal'); xlabel('Time (s)'); ylabel('Amplitude (mV)');
+subplot(2,1,2);
+plot(t, x, 'r'); grid on; xlim([0 4]);
+title('Noisy ECG Signal (Baseline Wander + 50 Hz + EMG)');
+xlabel('Time (s)'); ylabel('Amplitude (mV)');
+
+%% FIGURES 2-4: FILTER ANALYSIS
+analyseFilter(sos_lp, z_lp, p_lp, Fs, [0 Fn],  40,   Fp_lp, ...
+              sprintf('Low-Pass (%g Hz, N=%d)', Fp_lp, N_lp));
+analyseFilter(sos_hp, z_hp, p_hp, Fs, [0 5],   4*Fs, Fp_hp, ...
+              sprintf('High-Pass (%g Hz, N=%d)', Fp_hp, N_hp));
+analyseFilter(sos_bs, z_bs, p_bs, Fs, [35 65], 2*Fs, 50, ...
+              sprintf('Bandstop (%g-%g Hz, N=%d)', Fp_bs(1), Fp_bs(2), 2*N_bs));
+
+%% FIGURE 5: FINAL ECG COMPARISON
+figure('Name', 'Final Cascaded Chebyshev ECG Comparison');
 subplot(3,1,1);
-plot(t,reference);
-title('Clean Reference ECG');
-xlabel('Time (seconds)');
-ylabel('Amplitude');
-grid on;
-
+plot(t, reference, 'c'); grid on; xlim([1.5 5.5]);
+title('Clean Reference ECG'); ylabel('Amplitude (mV)');
 subplot(3,1,2);
-plot(t,x);
-title('Noisy ECG Signal');
-xlabel('Time (seconds)');
-ylabel('Amplitude');
-grid on;
-
+plot(t, x, 'r'); grid on; xlim([1.5 5.5]);
+title(sprintf('Noisy ECG (Input SNR = %.2f dB, RMSE = %.4f mV)', snr_in, rmse(x)));
+ylabel('Amplitude (mV)');
 subplot(3,1,3);
-plot(t,y_final);
-title('Final Filtered ECG');
-xlabel('Time (seconds)');
-ylabel('Amplitude');
-grid on;
+plot(t, y_final, 'g'); grid on; xlim([1.5 5.5]);
+title(sprintf('Chebyshev Denoised ECG (Output SNR = %.2f dB, Improvement = %+.2f dB)', ...
+              snr_out, snr_out - snr_in));
+xlabel('Time (s)'); ylabel('Amplitude (mV)');
 
+%% FIGURE 6: FFT SPECTRUM
+f = (0:floor(N/2))' * Fs/N;
+oneSided = @(s) abs(fft(s))/N;
+X = oneSided(x);  R = oneSided(reference);  Y = oneSided(y_final);
+idx = 1:length(f);
 
-%% 26. MANUAL IIR FILTER FUNCTION
+figure('Name', 'Final FFT Spectrum Comparison');
+plot(f, X(idx), 'r'); hold on;
+plot(f, R(idx), 'c');
+plot(f, Y(idx), 'g'); grid on; hold off;
+title('FFT Spectrum: Clean vs. Noisy vs. Chebyshev Output');
+xlabel('Frequency (Hz)'); ylabel('Magnitude');
+legend('Noisy ECG', 'Clean Reference', 'Chebyshev Denoised');
 
-function y = manualIIR(x,b,a)
+%% FIGURE 7: WELCH PSD
+L = min(2048, N);
+[Px, fw] = pwelch(x,         hamming(L), floor(L/2), L, Fs);
+[Pr, ~]  = pwelch(reference, hamming(L), floor(L/2), L, Fs);
+[Py, ~]  = pwelch(y_final,   hamming(L), floor(L/2), L, Fs);
 
-    x = x(:);
+figure('Name', 'Welch PSD Comparison');
+plot(fw, 10*log10(Px), 'r'); hold on;
+plot(fw, 10*log10(Pr), 'c');
+plot(fw, 10*log10(Py), 'g'); grid on; hold off;
+title('Welch PSD: Clean vs. Noisy vs. Chebyshev Output');
+xlabel('Frequency (Hz)'); ylabel('Power / Frequency (dB/Hz)');
+legend('Noisy ECG', 'Clean Reference', 'Chebyshev Denoised');
 
-    L = length(x);
-    y = zeros(L,1);
+%% FIGURE 8: STFT SPECTROGRAM
+W = 256;
+figure('Name', 'STFT Spectrogram Comparison');
+subplot(2,1,1);
+spectrogram(x, hamming(W), W/2, 512, Fs, 'yaxis');
+title('Spectrogram - Noisy ECG'); caxis([-150 -20]);
+subplot(2,1,2);
+spectrogram(y_final, hamming(W), W/2, 512, Fs, 'yaxis');
+title('Spectrogram - Chebyshev Denoised ECG'); caxis([-150 -20]);
 
-    for n = 1:L
+%% LOCAL FUNCTIONS (must stay at the end of the file)
 
-        for k = 1:length(b)
-
-            idx = n-k+1;
-
-            if idx>0
-                y(n) = y(n)+b(k)*x(idx);
-            end
-
-        end
-
-        for k = 2:length(a)
-
-            idx = n-k+1;
-
-            if idx>0
-                y(n) = y(n)-a(k)*y(idx);
-            end
-
-        end
-
-        y(n) = y(n)/a(1);
-
+function checkSpecs(name, m, passIdx, stopIdx, Rp, As)
+    ripple = max(m(passIdx)) - min(m(passIdx));
+    atten  = -max(m(stopIdx));
+    fprintf('\n%s: ripple = %.4f dB, attenuation = %.4f dB\n', name, ripple, atten);
+    if ripple <= Rp + 1e-3 && atten >= As - 1e-3
+        fprintf('Specifications satisfied.\n');
+    else
+        fprintf('Specifications NOT satisfied.\n');
     end
-
 end
 
+function analyseFilter(sos, z, p, Fs, fRange, nSamples, fMark, name)
+    f = linspace(fRange(1), fRange(2), 4000);
+    H = freqz(sos, f, Fs);
 
-%% 27. MANUAL POLYNOMIAL FROM ROOTS
+    n = 0:nSamples-1;
+    h = sosfilt(sos, [1; zeros(nSamples-1,1)]);   % impulse response
+    s = sosfilt(sos, ones(nSamples,1));           % step response
 
-function coefficients = polynomialFromRoots(r)
+    figure('Name', name);
 
-    coefficients = 1;
+    subplot(2,3,1);
+    plot(f, 20*log10(abs(H) + 1e-12), 'c'); hold on;
+    plot([fMark fMark], [-70 5], 'm--'); hold off; grid on;
+    xlim(fRange); ylim([-70 5]);
+    title([name ' - Magnitude']); xlabel('Frequency (Hz)'); ylabel('Magnitude (dB)');
 
-    for k = 1:length(r)
+    subplot(2,3,2);
+    plot(f, unwrap(angle(H))*180/pi, 'y'); grid on; xlim(fRange);
+    title('Phase Response'); xlabel('Frequency (Hz)'); ylabel('Phase (deg)');
 
-        newCoefficients = zeros(1,length(coefficients)+1);
+    subplot(2,3,3);
+    th = linspace(0, 2*pi, 400);
+    plot(cos(th), sin(th), 'k--'); hold on;
+    plot(real(z), imag(z), 'co');
+    plot(real(p), imag(p), 'rx'); hold off; grid on;
+    axis equal; axis([-1.4 1.4 -1.4 1.4]);
+    title('Pole-Zero Diagram'); xlabel('Real'); ylabel('Imaginary');
+    legend('Unit Circle', 'Zeros', 'Poles');
 
-        for j = 1:length(coefficients)
-
-            newCoefficients(j) = ...
-                newCoefficients(j)+coefficients(j);
-
-            newCoefficients(j+1) = ...
-                newCoefficients(j+1)-r(k)*coefficients(j);
-
-        end
-
-        coefficients = newCoefficients;
-
+    subplot(2,3,4);
+    if nSamples <= 50
+        stem(n, h, 'g');
+    else
+        plot(n, h, 'g');
     end
+    grid on;
+    title('Impulse Response h[n]'); xlabel('n (samples)'); ylabel('Amplitude');
 
-end
-
-
-%% 28. MANUAL FREQUENCY RESPONSE FUNCTION
-
-function H = manualFrequencyResponse(b,a,freq,Fs)
-
-    H = zeros(1,length(freq));
-
-    for i = 1:length(freq)
-
-        w = 2*pi*freq(i)/Fs;
-
-        numerator = 0;
-        denominator = 0;
-
-        for k = 1:length(b)
-
-            numerator = numerator ...
-                +b(k)*exp(-1i*w*(k-1));
-
-        end
-
-        for k = 1:length(a)
-
-            denominator = denominator ...
-                +a(k)*exp(-1i*w*(k-1));
-
-        end
-
-        H(i) = numerator/denominator;
-
+    subplot(2,3,5);
+    if nSamples <= 50
+        stem(n, s, 'm');
+    else
+        plot(n, s, 'm');
     end
+    grid on;
+    title('Step Response s[n]'); xlabel('n (samples)'); ylabel('Amplitude');
 
+    subplot(2,3,6);
+    plot(f, abs(H), 'c'); hold on;
+    plot([fMark fMark], [0 1.1], 'm--'); hold off; grid on;
+    xlim(fRange); ylim([0 1.1]);
+    title('Linear Magnitude'); xlabel('Frequency (Hz)'); ylabel('|H(f)|');
 end
-
-
