@@ -1,0 +1,204 @@
+function [y, filters] = iir_equalizer(x, Fs, bands, gains_dB, N, iir_choice, zero_phase, show_plots)
+% IIR_EQUALIZER  Multi-band IIR equalizer (Butterworth / Chebyshev I / II).
+%
+%   x          : input audio (mono)
+%   Fs         : sample rate of x (Hz)
+%   bands      : num_bands x 2 matrix [f_low f_high] in Hz
+%   gains_dB   : gain of each band in dB
+%   N          : filter order (band-pass bands become order 2N)
+%   iir_choice : 1 = Butterworth, 2 = Chebyshev I, 3 = Chebyshev II
+%   zero_phase : true (default) = filter forward and backward
+%   show_plots : true (default) = analysis figures
+%
+%   y          : equalized signal
+%   filters    : struct array with z, p, k, sos, order of every band
+
+    if nargin < 7, zero_phase = true; end
+    if nargin < 8, show_plots = true; end
+
+    if N < 1 || N ~= round(N)
+        error('Filter order must be a positive integer.');
+    end
+
+    Rp = 1;      % passband ripple, Chebyshev I (dB)
+    Rs = 40;     % stopband attenuation, Chebyshev II (dB)
+
+    typeNames = {'Butterworth', 'Chebyshev I', 'Chebyshev II'};
+
+    x = x(:);
+    Fn = Fs/2;
+    num_bands = size(bands, 1);
+    y = zeros(size(x));
+    filters = struct('z', {}, 'p', {}, 'k', {}, 'sos', {}, 'order', {});
+
+    %% w3 = frequency where the low-pass prototype is at -3 dB
+    % Each family defines its edge differently. We use w3 to correct the
+    % edges, so that ALL families are -3 dB exactly at the band limits.
+    switch iir_choice
+        case 1      % Butterworth edge is already the -3 dB point
+            w3 = 1;
+        case 2      % Chebyshev I edge is the -Rp dB point
+            eps_p = sqrt(10^(Rp/10) - 1);
+            w3 = cosh(acosh(1/eps_p)/N);
+        case 3      % Chebyshev II edge is the -Rs dB (stopband) point
+            w3 = 1/cosh(acosh(sqrt(10^(Rs/10) - 1))/N);
+        otherwise
+            error('iir_choice must be 1, 2 or 3.');
+    end
+
+    % Zero padding so that the filter tails are not cut at the ends
+    pad = round(0.2*Fs);
+
+    %% Design and apply one filter per band
+    for i = 1:num_bands
+        f1 = bands(i,1);
+        f2 = bands(i,2);
+
+        if f1 >= 0.999*Fn
+            warning('Band %d (%g-%g Hz) is above Nyquist, skipped.', i, f1, f2);
+            continue;
+        end
+
+        % Pre-warped analog edges (bilinear transform)
+        W1 = tan(pi*f1/Fs);
+        W2 = tan(pi*min(f2, 0.999*Fn)/Fs);
+
+        if f1 == 0                      % LOW-PASS
+            Wn = (2/pi)*atan(W2/w3);
+            [z, p, k] = designIIR(iir_choice, N, Rp, Rs, Wn, 'low');
+        elseif f2 >= 0.999*Fn           % HIGH-PASS
+            Wn = (2/pi)*atan(W1*w3);
+            [z, p, k] = designIIR(iir_choice, N, Rp, Rs, Wn, 'high');
+        else                            % BAND-PASS
+            B   = (W2 - W1)/w3;         % corrected bandwidth
+            W02 = W1*W2;                % centre frequency squared
+            Wa  = (-B + sqrt(B^2 + 4*W02))/2;
+            Wn  = (2/pi)*atan([Wa, Wa + B]);
+            [z, p, k] = designIIR(iir_choice, N, Rp, Rs, Wn, 'bandpass');
+        end
+
+        % Second-order sections are numerically safe for narrow low bands
+        sos = zp2sos(z, p, k);
+
+        filters(i).z     = z;
+        filters(i).p     = p;
+        filters(i).k     = k;
+        filters(i).sos   = sos;
+        filters(i).order = length(p);
+
+        % Filter the band
+        if zero_phase
+            xp = [zeros(pad,1); x; zeros(pad,1)];
+            v  = sosfilt(sos, xp);              % forward
+            v  = flipud(sosfilt(sos, flipud(v)));  % backward
+            v  = v(pad+1:pad+length(x));
+        else
+            v  = sosfilt(sos, x);
+        end
+
+        % Apply gain (dB -> linear) and add to the output
+        y = y + 10^(gains_dB(i)/20) * v;
+
+        fprintf('Band %2d (%5g - %5g Hz): order %2d, max |pole| = %.5f\n', ...
+            i, f1, f2, length(p), max(abs(p)));
+    end
+
+    %% Analysis plots
+    if ~show_plots
+        return;
+    end
+
+    f = linspace(0, Fn, 8192);
+    H_total = zeros(size(f));
+
+    for i = 1:numel(filters)
+        if isempty(filters(i).p), continue; end
+        S = filters(i);
+        name = sprintf('%s band %d (%g-%g Hz)', ...
+                       typeNames{iir_choice}, i, bands(i,1), bands(i,2));
+
+        % Frequency response: H(z) = k * prod(z - zeros) / prod(z - poles)
+        H = response(S, f, Fs);
+
+        if zero_phase
+            H_total = H_total + 10^(gains_dB(i)/20) * abs(H).^2;
+        else
+            H_total = H_total + 10^(gains_dB(i)/20) * H;
+        end
+
+        % Long enough to see low-frequency bands settle
+        L = round(0.05*Fs);
+        n = (0:L-1)';
+        h = sosfilt(S.sos, [1; zeros(L-1,1)]);
+        s = sosfilt(S.sos, ones(L,1));
+
+        figure('Name', name);
+
+        subplot(2,3,1);
+        plot(f, 20*log10(abs(H) + 1e-12)); grid on;
+        xlim([0 Fn]); ylim([-80 5]);
+        title('Magnitude response'); xlabel('Hz'); ylabel('dB');
+
+        subplot(2,3,2);
+        plot(f, unwrap(angle(H))*180/pi); grid on; xlim([0 Fn]);
+        title('Phase response'); xlabel('Hz'); ylabel('degrees');
+
+        subplot(2,3,3);
+        th = linspace(0, 2*pi, 400);
+        plot(cos(th), sin(th), 'k--'); hold on;
+        plot(real(S.z), imag(S.z), 'bo');
+        plot(real(S.p), imag(S.p), 'rx'); hold off; grid on;
+        axis equal; axis([-1.3 1.3 -1.3 1.3]);
+        title('Pole-zero plot'); xlabel('Real'); ylabel('Imaginary');
+
+        subplot(2,3,4);
+        plot(n, h); grid on;
+        title('Impulse response'); xlabel('n (samples)');
+
+        subplot(2,3,5);
+        plot(n, s); grid on;
+        title('Step response'); xlabel('n (samples)');
+
+        subplot(2,3,6);
+        axis off;
+        text(0, 0.7, name);
+        text(0, 0.5, sprintf('Filter order = %d', S.order));
+        text(0, 0.3, sprintf('Gain = %+g dB', gains_dB(i)));
+    end
+
+    % Overall equalizer response (all bands + gains)
+    figure('Name', 'Total equalizer response');
+    semilogx(f(2:end), 20*log10(abs(H_total(2:end)) + 1e-12)); grid on;
+    xlim([20 Fn]);
+    title(['Total response - ' typeNames{iir_choice}]);
+    xlabel('Frequency (Hz)'); ylabel('dB');
+end
+
+%% ---------------- LOCAL FUNCTIONS ----------------
+function [z, p, k] = designIIR(choice, N, Rp, Rs, Wn, type)
+    if strcmp(type, 'high')
+        extra = {'high'};
+    else
+        extra = {};     % one edge = low-pass, two edges = band-pass
+    end
+
+    switch choice
+        case 1
+            [z, p, k] = butter(N, Wn, extra{:});
+        case 2
+            [z, p, k] = cheby1(N, Rp, Wn, extra{:});
+        case 3
+            [z, p, k] = cheby2(N, Rs, Wn, extra{:});
+    end
+end
+
+function H = response(S, f, Fs)
+    zv = exp(1i*2*pi*f/Fs);
+    H = S.k * ones(size(f));
+    for m = 1:length(S.p)
+        H = H ./ (zv - S.p(m));
+    end
+    for m = 1:length(S.z)
+        H = H .* (zv - S.z(m));
+    end
+end
