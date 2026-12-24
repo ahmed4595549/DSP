@@ -125,36 +125,41 @@ title('FFT Spectrum: Noisy (red), Clean (cyan), FIR Output (green)');
 xlabel('Frequency (Hz)'); ylabel('Magnitude');
 
 %% ========================================================================
-%  SECTION 8: WELCH PSD COMPARISON
+%  SECTION 8: WELCH PSD COMPARISON (pwelch)
 %  ========================================================================
-win_len = 2048;                             % 50% overlap
+win_len = 2048;
+overlap = 1024;
+nfft    = 4096;
 
-[P_ref, f_psd] = welch_psd(ref_ss,   win_len, Fs);
-P_noisy        = welch_psd(noisy_ss, win_len, Fs);
-P_out          = welch_psd(out_ss,   win_len, Fs);
+[P_ref,   f_psd] = pwelch(ref_ss,   win_len, overlap, nfft, Fs);
+[P_noisy, ~]     = pwelch(noisy_ss, win_len, overlap, nfft, Fs);
+[P_out,   ~]     = pwelch(out_ss,   win_len, overlap, nfft, Fs);
 
-figure;
-plot(f_psd, 10*log10(P_noisy + 1e-12), 'r'); hold on;
-plot(f_psd, 10*log10(P_ref   + 1e-12), 'c');
-plot(f_psd, 10*log10(P_out   + 1e-12), 'g');
-title('Welch PSD: Noisy (red), Clean (cyan), FIR Output (green)');
+figure('Name', 'Welch PSD Comparison', 'Position', [140 120 950 450]);
+plot(f_psd, 10*log10(P_noisy + eps), 'r', 'LineWidth', 1.0); hold on;
+plot(f_psd, 10*log10(P_ref   + eps), 'c', 'LineWidth', 1.3);
+plot(f_psd, 10*log10(P_out   + eps), 'g', 'LineWidth', 1.2);
+xlim([0, Fs/2]); grid on;
 xlabel('Frequency (Hz)'); ylabel('Power / Frequency (dB/Hz)');
+title('Welch PSD: Clean vs. Noisy vs. FIR Output');
+legend('Noisy ECG', 'Clean Reference', 'FIR Denoised', 'Location', 'northeast');
 
 %% ========================================================================
 %  SECTION 9: SPECTROGRAM (STFT) COMPARISON
 %  ========================================================================
-% imagesc, axis xy and colorbar are used only to draw the picture
-stft_win = 256;
-stft_hop = 128;
+stft_win  = 256;
+stft_ovlp = 128;
+stft_nfft = 512;
 
-[S_noisy, t_s, f_s] = stft_db(noisy_ss, stft_win, stft_hop, Fs);
-S_out               = stft_db(out_ss,   stft_win, stft_hop, Fs);
+figure('Name', 'STFT Spectrogram Comparison', 'Position', [160 100 1000 680]);
 
-figure;
-subplot(2,1,1); imagesc(t_s, f_s, S_noisy); axis xy; colorbar;
-title('Spectrogram - Noisy ECG'); ylabel('Frequency (Hz)');
-subplot(2,1,2); imagesc(t_s, f_s, S_out); axis xy; colorbar;
-title('Spectrogram - FIR Denoised ECG'); xlabel('Time (s)'); ylabel('Frequency (Hz)');
+subplot(2, 1, 1);
+spectrogram(noisy_ss, stft_win, stft_ovlp, stft_nfft, Fs, 'yaxis');
+title('Spectrogram - Noisy ECG');
+
+subplot(2, 1, 2);
+spectrogram(out_ss, stft_win, stft_ovlp, stft_nfft, Fs, 'yaxis');
+title('Spectrogram - FIR Denoised ECG');
 
 %% ========================================================================
 %  SECTION 10: HELPER FUNCTIONS
@@ -200,35 +205,4 @@ function p = unwrap_phase(p)
             p(i) = p(i) + 2*pi;
         end
     end
-end
-
-function [P, f] = welch_psd(s, L, Fs)
-% Welch: cut into 50% overlapping segments, window each one,
-% take |FFT|^2 and average over all segments.
-    w = 0.54 - 0.46*cos(2*pi*(0:L-1)/(L-1));
-    P = zeros(1, L/2+1);
-    count = 0;
-    for start = 1:L/2:length(s)-L+1
-        seg = s(start:start+L-1) .* w;
-        X = fft(seg);
-        P = P + abs(X(1:L/2+1)).^2;
-        count = count + 1;
-    end
-    P = P / (count * Fs * sum(w.^2));    % scale to power per Hz
-    P(2:L/2) = 2*P(2:L/2);               % add the negative frequencies
-    f = (0:L/2)*Fs/L;
-end
-
-function [S, t, f] = stft_db(s, L, hop, Fs)
-% Short-time Fourier transform: FFT of short overlapping windows.
-% Each column of S is the spectrum (dB) at one moment in time.
-    w = 0.54 - 0.46*cos(2*pi*(0:L-1)/(L-1));
-    starts = 1:hop:length(s)-L+1;
-    S = zeros(L/2+1, length(starts));
-    for i = 1:length(starts)
-        X = fft(s(starts(i):starts(i)+L-1) .* w);
-        S(:,i) = 20*log10(abs(X(1:L/2+1)) + 1e-6)';
-    end
-    t = (starts - 1 + L/2)/Fs;           % centre time of each window
-    f = (0:L/2)*Fs/L;
 end
