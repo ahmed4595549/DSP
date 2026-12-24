@@ -86,7 +86,7 @@ if filter_family == 1
     while ~ismember(win_choice, [1, 2, 3])
         win_choice = input('Invalid choice. Enter 1, 2, or 3: ');
     end
-    default_order = 100;
+    default_order = 2000;
 else
     fprintf('\nSelect IIR Type:\n');
     fprintf('  1 - Butterworth\n');
